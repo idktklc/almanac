@@ -35,6 +35,7 @@ import {
   extractFriendlyErrorMessage,
   googleProvider,
   handleFirestoreError,
+  isAuthOrPermissionError,
 } from './lib/firebase';
 import {
   batchSetEventsSeen,
@@ -102,6 +103,13 @@ export default function App() {
   const [eventsLoaded, setEventsLoaded] = useState(false);
   const [syncLogs, setSyncLogs] = useState<SyncLog[]>([]);
   const [bannerError, setBannerError] = useState<string | null>(null);
+  const [listenerGeneration, setListenerGeneration] = useState(0);
+  const [reconnectingSession, setReconnectingSession] = useState(false);
+
+  const activeUidRef = useRef<string | null>(null);
+  const recoveryAttemptsRef = useRef(0);
+  const recoveryInFlightRef = useRef(false);
+  const hiddenSinceRef = useRef<number | null>(null);
 
   // Navigation & filter state (All categories shown by default!)
   const [activeView, setActiveView] = useState<AppView>('unseen');
@@ -197,11 +205,51 @@ export default function App() {
     }, SEEN_FLUSH_DEBOUNCE_MS);
   }, [flushPendingSeen]);
 
-  // Flush pending seen items on tab hide/leave and auto-recover when network returns
+  // --- Automatic token refresh & Firestore listener recovery ---
+  const recoverSessionAndListeners = useCallback(async (isManual = false) => {
+    if (recoveryInFlightRef.current) return;
+    if (!isManual && recoveryAttemptsRef.current >= 2) return;
+
+    const currentUser = auth.currentUser;
+    if (!currentUser) return;
+
+    recoveryInFlightRef.current = true;
+    if (isManual) {
+      setReconnectingSession(true);
+      recoveryAttemptsRef.current = 0;
+    } else {
+      recoveryAttemptsRef.current += 1;
+    }
+
+    try {
+      await currentUser.getIdToken(true);
+      if (!profileRef.current) {
+        const ensured = await ensureUserProfile(currentUser);
+        setProfile(ensured);
+      }
+      setProfileReady(true);
+      setBannerError(null);
+      setListenerGeneration((g) => g + 1);
+    } catch (err) {
+      setBannerError(extractFriendlyErrorMessage(err));
+    } finally {
+      recoveryInFlightRef.current = false;
+      setReconnectingSession(false);
+    }
+  }, []);
+
+  // Flush pending seen items on tab hide/leave and keep auth tokens fresh on tab return/online
   useEffect(() => {
     const onVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
+        hiddenSinceRef.current = Date.now();
         void flushPendingSeen();
+      } else if (document.visibilityState === 'visible') {
+        const hiddenMs = hiddenSinceRef.current ? Date.now() - hiddenSinceRef.current : 0;
+        hiddenSinceRef.current = null;
+        if (auth.currentUser && hiddenMs > 10 * 60_000) {
+          void auth.currentUser.getIdToken(false).catch(() => undefined);
+        }
       }
     };
     const onBeforeUnload = () => {
@@ -209,8 +257,13 @@ export default function App() {
     };
     const onOnline = () => {
       setBannerError((prev) =>
-        prev && /network|offline|quota|unable to reach/i.test(prev) ? null : prev,
+        prev && /network|offline|quota|unable to reach|session needs a quick refresh/i.test(prev)
+          ? null
+          : prev,
       );
+      if (auth.currentUser) {
+        void auth.currentUser.getIdToken(false).catch(() => undefined);
+      }
       void flushPendingSeen();
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -236,9 +289,10 @@ export default function App() {
     const unsubscribe = onAuthStateChanged(auth, async (nextUser) => {
       if (!active) return;
       setAuthError(null);
-      setBannerError(null);
 
       if (!nextUser) {
+        activeUidRef.current = null;
+        recoveryAttemptsRef.current = 0;
         setUser(null);
         setProfile(null);
         setProfileReady(false);
@@ -250,15 +304,27 @@ export default function App() {
         setSessionPassedIds(new Set());
         pendingSeenFlushRef.current.clear();
         setSyncStatusText(null);
+        setBannerError(null);
         didAutoSyncRef.current = false;
         setAuthReady(true);
         return;
       }
 
+      const isSameUser = activeUidRef.current === nextUser.uid;
+      activeUidRef.current = nextUser.uid;
       setUser(nextUser);
       setAuthReady(true);
+
+      // Avoid tearing down live listeners or blanking UI if auth re-emits for the already active user
+      if (isSameUser && profileRef.current) {
+        setProfileReady(true);
+        return;
+      }
+
+      setBannerError(null);
       setProfileReady(false);
       didAutoSyncRef.current = false;
+      recoveryAttemptsRef.current = 0;
 
       try {
         const ensured = await ensureUserProfile(nextUser);
@@ -282,20 +348,37 @@ export default function App() {
   useEffect(() => {
     if (!authReady || !profileReady || !uid) return;
 
+    const handleSnapshotError = (err: unknown, op: OperationType, path: string) => {
+      if (isAuthOrPermissionError(err) && recoveryAttemptsRef.current < 2) {
+        // Silently refresh Firebase ID token and re-attach listeners before surfacing an error
+        window.setTimeout(() => {
+          void recoverSessionAndListeners(false);
+        }, 400);
+        return;
+      }
+      try {
+        handleFirestoreError(err, op, path);
+      } catch (wrapped) {
+        setBannerError(extractFriendlyErrorMessage(wrapped));
+      }
+    };
+
+    const markHealthy = () => {
+      recoveryAttemptsRef.current = 0;
+      setBannerError((prev) =>
+        prev && /session needs a quick refresh|account permissions/i.test(prev) ? null : prev,
+      );
+    };
+
     const unsubProfile = onSnapshot(
       doc(db, 'users', uid),
       (snap) => {
+        markHealthy();
         if (snap.exists()) {
           setProfile(snap.data() as UserProfile);
         }
       },
-      (err) => {
-        try {
-          handleFirestoreError(err, OperationType.GET, `users/${uid}`);
-        } catch (wrapped) {
-          setBannerError(extractFriendlyErrorMessage(wrapped));
-        }
-      },
+      (err) => handleSnapshotError(err, OperationType.GET, `users/${uid}`),
     );
 
     const sourcesQuery = query(
@@ -306,6 +389,7 @@ export default function App() {
     const unsubSources = onSnapshot(
       sourcesQuery,
       (snap) => {
+        markHealthy();
         const list: EventSource[] = snap.docs.map((d) => ({
           id: d.id,
           ...(d.data() as Omit<EventSource, 'id'>),
@@ -314,13 +398,7 @@ export default function App() {
         setSources(list);
         setSourcesLoaded(true);
       },
-      (err) => {
-        try {
-          handleFirestoreError(err, OperationType.LIST, `users/${uid}/sources`);
-        } catch (wrapped) {
-          setBannerError(extractFriendlyErrorMessage(wrapped));
-        }
-      },
+      (err) => handleSnapshotError(err, OperationType.LIST, `users/${uid}/sources`),
     );
 
     const eventsQuery = query(
@@ -331,6 +409,7 @@ export default function App() {
     const unsubEvents = onSnapshot(
       eventsQuery,
       (snap) => {
+        markHealthy();
         const list: AggregatedEvent[] = snap.docs.map((d) => ({
           id: d.id,
           ...(d.data() as Omit<AggregatedEvent, 'id'>),
@@ -338,13 +417,7 @@ export default function App() {
         setEvents(list);
         setEventsLoaded(true);
       },
-      (err) => {
-        try {
-          handleFirestoreError(err, OperationType.LIST, `users/${uid}/events`);
-        } catch (wrapped) {
-          setBannerError(extractFriendlyErrorMessage(wrapped));
-        }
-      },
+      (err) => handleSnapshotError(err, OperationType.LIST, `users/${uid}/events`),
     );
 
     const logsQuery = query(
@@ -355,6 +428,7 @@ export default function App() {
     const unsubLogs = onSnapshot(
       logsQuery,
       (snap) => {
+        markHealthy();
         const list: SyncLog[] = snap.docs.map((d) => ({
           id: d.id,
           ...(d.data() as Omit<SyncLog, 'id'>),
@@ -362,13 +436,7 @@ export default function App() {
         list.sort((a, b) => timestampToMs(b.createdAt) - timestampToMs(a.createdAt));
         setSyncLogs(list);
       },
-      (err) => {
-        try {
-          handleFirestoreError(err, OperationType.LIST, `users/${uid}/syncLogs`);
-        } catch (wrapped) {
-          setBannerError(extractFriendlyErrorMessage(wrapped));
-        }
-      },
+      (err) => handleSnapshotError(err, OperationType.LIST, `users/${uid}/syncLogs`),
     );
 
     return () => {
@@ -377,7 +445,7 @@ export default function App() {
       unsubEvents();
       unsubLogs();
     };
-  }, [authReady, profileReady, uid]);
+  }, [authReady, profileReady, uid, listenerGeneration, recoverSessionAndListeners]);
 
   // --- AI Website Scanning Handlers ---
   const handleScanSingleSource = useCallback(
@@ -1318,6 +1386,7 @@ export default function App() {
         onSelectView={handleSelectView}
         counts={counts}
         profile={profile}
+        user={user}
         onSignOut={handleSignOut}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
@@ -1388,20 +1457,37 @@ export default function App() {
           </div>
         </header>
 
-        {/* Global error recovery banner if Firestore/network fails */}
+        {/* Global error recovery banner if Firestore/network/session fails */}
         {bannerError && (
           <div
             role="alert"
-            className="bg-[#FBEFEF] border-b border-[#991B1B]/25 px-5 sm:px-8 py-2.5 flex items-center justify-between gap-4 text-xs text-[#7F1D1D]"
+            className="bg-[#FBEFEF] border-b border-[#991B1B]/25 px-5 sm:px-8 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-[#7F1D1D]"
           >
             <span className="break-words">{bannerError}</span>
-            <button
-              type="button"
-              onClick={() => setBannerError(null)}
-              className="font-medium underline whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Dismiss
-            </button>
+            <div className="flex items-center gap-3 shrink-0">
+              <button
+                type="button"
+                disabled={reconnectingSession}
+                onClick={() => void recoverSessionAndListeners(true)}
+                className="font-semibold underline whitespace-nowrap disabled:opacity-60 cursor-pointer"
+              >
+                {reconnectingSession ? 'Reconnecting…' : 'Retry connection'}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSignIn()}
+                className="font-medium underline whitespace-nowrap cursor-pointer"
+              >
+                Sign in again
+              </button>
+              <button
+                type="button"
+                onClick={() => setBannerError(null)}
+                className="font-medium opacity-80 hover:opacity-100 whitespace-nowrap cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
           </div>
         )}
 
@@ -1432,11 +1518,26 @@ export default function App() {
               onDeleteSource={handleDeleteSource}
               isBulkScanning={isBulkScanning}
             />
-          ) : activeView === 'preferences' && profile ? (
-            <PreferencesView profile={profile} onUpdate={handleUpdatePreferences} />
+          ) : activeView === 'preferences' ? (
+            profile ? (
+              <PreferencesView profile={profile} onUpdate={handleUpdatePreferences} />
+            ) : (
+              <div className="max-w-[760px] mx-auto px-5 sm:px-8 py-16 text-center space-y-3">
+                <p className="font-serif text-xl text-[#1C1917]">Loading your preferences…</p>
+                {bannerError && (
+                  <button
+                    type="button"
+                    onClick={() => void recoverSessionAndListeners(true)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-[#14532D] text-white rounded-md hover:bg-[#0F3F22] cursor-pointer"
+                  >
+                    Retry connection
+                  </button>
+                )}
+              </div>
+            )
           ) : (
             <EventFeedView
-              view={activeView === 'preferences' ? 'unseen' : activeView}
+              view={activeView}
               onSelectView={handleSelectView}
               scopedViewCounts={scopedViewCounts}
               loading={!profileReady || !sourcesLoaded || !eventsLoaded}

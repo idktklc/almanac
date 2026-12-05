@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import type { User } from 'firebase/auth';
 import {
   Bookmark,
   CheckCircle2,
@@ -26,6 +27,7 @@ interface SidebarProps {
     sources: number;
   };
   profile: UserProfile | null;
+  user?: User | null;
   onSignOut: () => Promise<void>;
   mobileOpen: boolean;
   onCloseMobile: () => void;
@@ -36,6 +38,7 @@ export function Sidebar({
   onSelectView,
   counts,
   profile,
+  user,
   onSignOut,
   mobileOpen,
   onCloseMobile,
@@ -70,8 +73,20 @@ export function Sidebar({
     onCloseMobile();
   };
 
-  const avatarUrl = safeHref(profile?.photoUrl);
-  const initials = (profile?.displayName || profile?.email || 'R')
+  const accountName =
+    profile?.displayName ||
+    user?.displayName ||
+    profile?.email?.split('@')[0] ||
+    user?.email?.split('@')[0] ||
+    'Account';
+  const accountEmail = profile?.email || user?.email || '';
+  const avatarUrl = safeHref(profile?.photoUrl || user?.photoURL || '');
+
+  useEffect(() => {
+    setAvatarFailed(false);
+  }, [avatarUrl]);
+
+  const initials = (accountName || accountEmail || 'A')
     .split(/\s+/)
     .slice(0, 2)
     .map((p) => p.charAt(0).toUpperCase())
@@ -189,7 +204,7 @@ export function Sidebar({
             {avatarUrl && !avatarFailed ? (
               <img
                 src={avatarUrl}
-                alt={profile?.displayName || 'Account avatar'}
+                alt={accountName}
                 referrerPolicy="no-referrer"
                 onError={() => setAvatarFailed(true)}
                 className="w-7 h-7 rounded-full object-cover border border-[#CFC7B7] shrink-0"
@@ -201,9 +216,9 @@ export function Sidebar({
             )}
             <div className="min-w-0">
               <p className="text-xs font-medium text-[#1C1917] truncate">
-                {profile?.displayName || 'Signed in'}
+                {accountName}
               </p>
-              <p className="text-[11px] text-[#78716C] truncate">{profile?.email || ''}</p>
+              <p className="text-[11px] text-[#78716C] truncate">{accountEmail}</p>
             </div>
           </div>
           <button

@@ -26,7 +26,7 @@ import {
   type SourceStatus,
   type UserProfile,
 } from '../types';
-import { auth, db, handleFirestoreError } from './firebase';
+import { auth, db, handleFirestoreError, isAuthOrPermissionError } from './firebase';
 import {
   generateSafeDocId,
   LIMITS,
@@ -42,11 +42,15 @@ const MAX_BATCH_WRITES = 400;
 export async function ensureUserProfile(user: User): Promise<UserProfile> {
   const path = `users/${user.uid}`;
   const ref = doc(db, 'users', user.uid);
-  try {
+  const displayName = truncate(
+    user.displayName || user.email?.split('@')[0] || 'Reader',
+    LIMITS.displayName,
+  );
+  const email = truncate(user.email || '', LIMITS.email);
+  const photoUrl = safeHref(user.photoURL)?.slice(0, LIMITS.photoUrl) || '';
+
+  const runEnsure = async (): Promise<UserProfile> => {
     const snap = await getDoc(ref);
-    const displayName = truncate(user.displayName || user.email?.split('@')[0] || 'Reader', LIMITS.displayName);
-    const email = truncate(user.email || '', LIMITS.email);
-    const photoUrl = safeHref(user.photoURL)?.slice(0, LIMITS.photoUrl) || '';
 
     if (!snap.exists()) {
       const payload = {
@@ -76,15 +80,39 @@ export async function ensureUserProfile(user: User): Promise<UserProfile> {
       existing.email !== email ||
       existing.photoUrl !== photoUrl
     ) {
-      await updateDoc(ref, {
-        displayName,
-        email,
-        photoUrl,
-        updatedAt: serverTimestamp(),
-      });
+      // Non-critical display metadata refresh — never block workspace access if this fails
+      try {
+        await updateDoc(ref, {
+          displayName,
+          email,
+          photoUrl,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (syncErr) {
+        console.warn('Non-critical profile display sync skipped:', syncErr);
+      }
     }
-    return existing;
+    return {
+      ...existing,
+      displayName: existing.displayName || displayName,
+      email: existing.email || email,
+      photoUrl: existing.photoUrl || photoUrl,
+    };
+  };
+
+  try {
+    // Ensure Firebase Auth ID token is ready before initial Firestore read/write
+    await user.getIdToken(false).catch(() => undefined);
+    return await runEnsure();
   } catch (err) {
+    if (isAuthOrPermissionError(err)) {
+      try {
+        await user.getIdToken(true);
+        return await runEnsure();
+      } catch (retryErr) {
+        handleFirestoreError(retryErr, OperationType.WRITE, path);
+      }
+    }
     handleFirestoreError(err, OperationType.WRITE, path);
   }
 }
@@ -794,7 +822,8 @@ export async function batchSetEventsSeen(
   const uniqueIds = Array.from(new Set(eventIds)).filter(Boolean);
   if (uniqueIds.length === 0) return;
   const path = `users/${uid}/events`;
-  try {
+
+  const commitAll = async (): Promise<void> => {
     for (let i = 0; i < uniqueIds.length; i += MAX_BATCH_WRITES) {
       const slice = uniqueIds.slice(i, i + MAX_BATCH_WRITES);
       const batch = writeBatch(db);
@@ -807,7 +836,20 @@ export async function batchSetEventsSeen(
       }
       await batch.commit();
     }
+  };
+
+  try {
+    await commitAll();
   } catch (err) {
+    if (isAuthOrPermissionError(err) && auth.currentUser?.uid === uid) {
+      try {
+        await auth.currentUser.getIdToken(true);
+        await commitAll();
+        return;
+      } catch (retryErr) {
+        handleFirestoreError(retryErr, OperationType.UPDATE, path);
+      }
+    }
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
 }

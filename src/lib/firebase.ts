@@ -4,34 +4,13 @@ import {
   doc,
   getDocFromServer,
   getFirestore,
-  initializeFirestore,
-  persistentLocalCache,
-  persistentMultipleTabManager,
-  type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { OperationType } from '../types';
 
 export const app = initializeApp(firebaseConfig);
-
-function createFirestoreInstance(): Firestore {
-  try {
-    return initializeFirestore(
-      app,
-      {
-        localCache: persistentLocalCache({
-          tabManager: persistentMultipleTabManager(),
-        }),
-      },
-      firebaseConfig.firestoreDatabaseId,
-    );
-  } catch {
-    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
-  }
-}
-
-export const db = createFirestoreInstance();
 export const auth = getAuth(app);
+export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
@@ -51,6 +30,22 @@ export interface FirestoreErrorInfo {
       email?: string | null;
     }>;
   };
+}
+
+export function isAuthOrPermissionError(err: unknown): boolean {
+  const code =
+    err && typeof err === 'object' && 'code' in err
+      ? String((err as { code?: unknown }).code || '').toLowerCase()
+      : '';
+  const msg = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
+  return (
+    code.includes('permission-denied') ||
+    code.includes('unauthenticated') ||
+    code.startsWith('auth/') ||
+    msg.includes('permission-denied') ||
+    msg.includes('insufficient permissions') ||
+    msg.includes('unauthenticated')
+  );
 }
 
 export function handleFirestoreError(
@@ -87,13 +82,20 @@ export function extractFriendlyErrorMessage(err: unknown): string {
   try {
     const parsed = JSON.parse(raw) as { error?: string };
     if (parsed?.error) {
-      if (parsed.error.includes('permission-denied') || parsed.error.includes('insufficient permissions')) {
-        return 'Unable to complete that change due to account permissions. Please sign out and sign back in.';
+      if (
+        parsed.error.includes('permission-denied') ||
+        parsed.error.includes('insufficient permissions') ||
+        parsed.error.includes('unauthenticated')
+      ) {
+        return 'Your sign-in session needs a quick refresh. Click Retry connection or sign back in.';
       }
       return parsed.error;
     }
   } catch {
     // plain error message
+  }
+  if (isAuthOrPermissionError(err)) {
+    return 'Your sign-in session needs a quick refresh. Click Retry connection or sign back in.';
   }
   return raw || 'Something went wrong. Please try again.';
 }

@@ -9,17 +9,22 @@ import {
 } from './components/ErrorBoundary.tsx';
 import './index.css';
 
-// Register service worker for offline resilience and silent background updates
+// Register service worker in production only (without forcing disruptive mid-session reloads)
 try {
-  const updateSW = registerSW({
-    immediate: true,
-    onNeedRefresh() {
-      void updateSW(true);
-    },
-    onRegisterError(err) {
-      console.warn('Service worker registration skipped:', err);
-    },
-  });
+  if (import.meta.env.PROD) {
+    registerSW({
+      immediate: true,
+      onRegisterError(err) {
+        console.warn('Service worker registration skipped:', err);
+      },
+    });
+  } else if ('serviceWorker' in navigator) {
+    void navigator.serviceWorker.getRegistrations().then((regs) => {
+      regs.forEach((reg) => {
+        void reg.unregister();
+      });
+    });
+  }
 } catch {
   // Ignore in restricted browsing contexts (e.g. private iframes)
 }
