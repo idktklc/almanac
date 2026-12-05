@@ -1,0 +1,450 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated reader profile and daily feed preferences.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the profile owner."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Display name from Google account."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254,
+          "description": "Verified account email address."
+        },
+        "photoUrl": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional profile avatar URL."
+        },
+        "autoMarkOnScroll": {
+          "type": "boolean",
+          "description": "Whether events are automatically marked as seen when scrolled past."
+        },
+        "scrollDwellMs": {
+          "type": "number",
+          "enum": [400, 700, 1200],
+          "description": "Minimum dwell duration in milliseconds before scroll-past marks seen."
+        },
+        "autoSyncOnVisit": {
+          "type": "boolean",
+          "description": "Whether overdue active sources check automatically when opening Almanac."
+        },
+        "pinnedCategories": {
+          "type": "array",
+          "description": "Bounded list (max 15) of favorite interest categories."
+        },
+        "customCategories": {
+          "type": "array",
+          "description": "Bounded list (max 15) of user-defined interest categories passed to AI extraction."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of profile creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest profile update."
+        }
+      },
+      "required": [
+        "ownerId",
+        "displayName",
+        "email",
+        "photoUrl",
+        "autoMarkOnScroll",
+        "scrollDwellMs",
+        "autoSyncOnVisit",
+        "pinnedCategories",
+        "customCategories",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "EventSource": {
+      "title": "EventSource",
+      "description": "A user-added website URL monitored by AI for newly published events.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "url": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 1000,
+          "pattern": "^https?://.+"
+        },
+        "domain": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "paused", "error"]
+        },
+        "accessMode": {
+          "type": "string",
+          "enum": ["public", "login-required"],
+          "description": "Optional access type indicating whether the site is public or behind a login page such as Google sign-in."
+        },
+        "sessionStatus": {
+          "type": "string",
+          "enum": ["none", "connected", "expired"],
+          "description": "Optional status of a server-encrypted persistent login session for automatic daily checks."
+        },
+        "sessionHint": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Non-secret label describing the connected session target (e.g. Connected · cordy.sg)."
+        },
+        "encryptedSession": {
+          "type": "string",
+          "maxLength": 16000,
+          "pattern": "^$|^enc:v1:[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$",
+          "description": "Opaque AES-256-GCM server-encrypted session blob bound to ownerId, sourceId, and target origin."
+        },
+        "checkIntervalHours": {
+          "type": "number",
+          "enum": [0, 6, 12, 24]
+        },
+        "defaultCategory": {
+          "type": "string",
+          "maxLength": 48
+        },
+        "lastCheckedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "lastUpdatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "lastContentHash": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "lastSyncSummary": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "eventCount": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "url",
+        "domain",
+        "name",
+        "notes",
+        "status",
+        "checkIntervalHours",
+        "defaultCategory",
+        "lastCheckedAt",
+        "lastUpdatedAt",
+        "lastContentHash",
+        "lastSyncSummary",
+        "eventCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AggregatedEvent": {
+      "title": "AggregatedEvent",
+      "description": "A structured event listing extracted from a monitored website.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sourceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sourceName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "sourceDomain": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "sourceUrl": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 1000,
+          "pattern": "^https?://.+"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 220
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 1200
+        },
+        "eventUrl": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 1000,
+          "pattern": "^https?://.+"
+        },
+        "applyUrl": {
+          "type": "string",
+          "maxLength": 1000,
+          "pattern": "^$|^https?://.+"
+        },
+        "groundingUrl": {
+          "type": "string",
+          "maxLength": 1000,
+          "pattern": "^$|^https?://.+"
+        },
+        "imageUrl": {
+          "type": "string",
+          "maxLength": 1000,
+          "pattern": "^$|^https?://.+",
+          "description": "Optional cover image URL extracted from the event page."
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48
+        },
+        "tags": {
+          "type": "array",
+          "description": "Up to 4 concise topic tags."
+        },
+        "startDate": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "endDate": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "dateDisplay": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "applicationDeadline": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "deadlineDisplay": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "location": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "format": {
+          "type": "string",
+          "enum": ["in-person", "online", "hybrid", "unspecified"]
+        },
+        "cost": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "seen": {
+          "type": "boolean"
+        },
+        "seenAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "saved": {
+          "type": "boolean"
+        },
+        "savedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "applicationStatus": {
+          "type": "string",
+          "enum": ["none", "interested", "applied", "archived"]
+        },
+        "appliedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "userNote": {
+          "type": "string",
+          "maxLength": 800
+        },
+        "contentFingerprint": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "sourceId",
+        "sourceName",
+        "sourceDomain",
+        "sourceUrl",
+        "title",
+        "summary",
+        "eventUrl",
+        "applyUrl",
+        "groundingUrl",
+        "category",
+        "tags",
+        "startDate",
+        "endDate",
+        "dateDisplay",
+        "applicationDeadline",
+        "deadlineDisplay",
+        "location",
+        "format",
+        "cost",
+        "seen",
+        "seenAt",
+        "saved",
+        "savedAt",
+        "applicationStatus",
+        "appliedAt",
+        "userNote",
+        "contentFingerprint",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SyncLog": {
+      "title": "SyncLog",
+      "description": "Immutable record of an AI website update check for a source.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sourceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sourceName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "method": {
+          "type": "string",
+          "enum": [
+            "direct",
+            "url-context",
+            "search-grounding",
+            "unchanged",
+            "browser-clip",
+            "pasted-content",
+            "screenshot-vision",
+            "authenticated-fetch"
+          ]
+        },
+        "outcome": {
+          "type": "string",
+          "enum": ["updated", "unchanged", "error"]
+        },
+        "newCount": {
+          "type": "number"
+        },
+        "updatedCount": {
+          "type": "number"
+        },
+        "message": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "sourceId",
+        "sourceName",
+        "method",
+        "outcome",
+        "newCount",
+        "updatedCount",
+        "message",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile and preferences document keyed by Firebase Auth UID."
+    },
+    "/users/{userId}/sources/{sourceId}": {
+      "schema": { "$ref": "#/entities/EventSource" },
+      "description": "Monitored event websites owned by the user."
+    },
+    "/users/{userId}/events/{eventId}": {
+      "schema": { "$ref": "#/entities/AggregatedEvent" },
+      "description": "Deduplicated events aggregated from the user's monitored websites."
+    },
+    "/users/{userId}/syncLogs/{logId}": {
+      "schema": { "$ref": "#/entities/SyncLog" },
+      "description": "Immutable check history logs for each monitored website."
+    }
+  }
+}

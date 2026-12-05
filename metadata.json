@@ -1,0 +1,6 @@
+{
+  "name": "Almanac",
+  "description": "A warm editorial daily dashboard that tracks event websites with AI, filters by personal interests, and clears events as you scroll past them.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

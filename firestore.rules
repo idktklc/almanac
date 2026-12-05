@@ -1,0 +1,417 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Hardened Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidHttpUrl(val, maxLen) {
+      return val is string && val.size() >= 8 && val.size() <= maxLen && val.matches('^https?://.+');
+    }
+
+    function isOptionalHttpUrl(val, maxLen) {
+      return val is string && val.size() <= maxLen && (val == '' || val.matches('^https?://.+'));
+    }
+
+    function isBoundedStringList(arr, maxItems, maxItemLen) {
+      return arr is list
+        && arr.size() <= maxItems
+        && (arr.size() == 0 || (arr[0] is string && arr[0].size() >= 1 && arr[0].size() <= maxItemLen))
+        && (arr.size() <= 1 || (arr[1] is string && arr[1].size() >= 1 && arr[1].size() <= maxItemLen))
+        && (arr.size() <= 2 || (arr[2] is string && arr[2].size() >= 1 && arr[2].size() <= maxItemLen))
+        && (arr.size() <= 3 || (arr[3] is string && arr[3].size() >= 1 && arr[3].size() <= maxItemLen));
+    }
+
+    function hasParentUser(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId))
+        && get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+    }
+
+    function hasParentSource(userId, sourceId) {
+      return exists(/databases/$(database)/documents/users/$(userId)/sources/$(sourceId));
+    }
+
+    // --- Validation Blueprints (Static validation only; zero DB reads) ---
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'displayName', 'email', 'photoUrl',
+          'autoMarkOnScroll', 'scrollDwellMs', 'autoSyncOnVisit',
+          'pinnedCategories', 'customCategories', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'displayName', 'email', 'photoUrl',
+          'autoMarkOnScroll', 'scrollDwellMs', 'autoSyncOnVisit',
+          'pinnedCategories', 'customCategories', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.displayName is string && data.displayName.size() <= 120
+        && data.email is string && data.email.size() <= 254
+        && isOptionalHttpUrl(data.photoUrl, 500)
+        && data.autoMarkOnScroll is bool
+        && data.scrollDwellMs in [400, 700, 1200]
+        && data.autoSyncOnVisit is bool
+        && isBoundedStringList(data.pinnedCategories, 15, 48)
+        && isBoundedStringList(data.customCategories, 15, 48)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSource(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'url', 'domain', 'name', 'notes', 'status',
+          'checkIntervalHours', 'defaultCategory', 'lastCheckedAt',
+          'lastUpdatedAt', 'lastContentHash', 'lastSyncSummary',
+          'eventCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'url', 'domain', 'name', 'notes', 'status', 'accessMode',
+          'sessionStatus', 'sessionHint', 'encryptedSession',
+          'checkIntervalHours', 'defaultCategory', 'lastCheckedAt',
+          'lastUpdatedAt', 'lastContentHash', 'lastSyncSummary',
+          'eventCount', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && isValidHttpUrl(data.url, 1000)
+        && data.domain is string && data.domain.size() >= 1 && data.domain.size() <= 255
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.notes is string && data.notes.size() <= 400
+        && data.status in ['active', 'paused', 'error']
+        && (!('accessMode' in data) || data.accessMode in ['public', 'login-required'])
+        && (!('sessionStatus' in data) || data.sessionStatus in ['none', 'connected', 'expired'])
+        && (!('sessionHint' in data) || (data.sessionHint is string && data.sessionHint.size() <= 160))
+        && (!('encryptedSession' in data) || (
+          data.encryptedSession is string
+          && data.encryptedSession.size() <= 16000
+          && (data.encryptedSession == '' || data.encryptedSession.matches('^enc:v1:[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$'))
+        ))
+        && data.checkIntervalHours in [0, 6, 12, 24]
+        && data.defaultCategory is string && data.defaultCategory.size() <= 48
+        && (data.lastCheckedAt == null || data.lastCheckedAt is timestamp)
+        && (data.lastUpdatedAt == null || data.lastUpdatedAt is timestamp)
+        && data.lastContentHash is string && data.lastContentHash.size() <= 128
+        && data.lastSyncSummary is string && data.lastSyncSummary.size() <= 300
+        && data.eventCount is int && data.eventCount >= 0 && data.eventCount <= 10000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEvent(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'sourceId', 'sourceName', 'sourceDomain', 'sourceUrl',
+          'title', 'summary', 'eventUrl', 'applyUrl', 'groundingUrl',
+          'category', 'tags', 'startDate', 'endDate', 'dateDisplay',
+          'applicationDeadline', 'deadlineDisplay', 'location', 'format',
+          'cost', 'seen', 'seenAt', 'saved', 'savedAt',
+          'applicationStatus', 'appliedAt', 'userNote',
+          'contentFingerprint', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'sourceId', 'sourceName', 'sourceDomain', 'sourceUrl',
+          'title', 'summary', 'eventUrl', 'applyUrl', 'groundingUrl', 'imageUrl',
+          'category', 'tags', 'startDate', 'endDate', 'dateDisplay',
+          'applicationDeadline', 'deadlineDisplay', 'location', 'format',
+          'cost', 'seen', 'seenAt', 'saved', 'savedAt',
+          'applicationStatus', 'appliedAt', 'userNote',
+          'contentFingerprint', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && isValidId(data.sourceId)
+        && data.sourceName is string && data.sourceName.size() >= 1 && data.sourceName.size() <= 120
+        && data.sourceDomain is string && data.sourceDomain.size() >= 1 && data.sourceDomain.size() <= 255
+        && isValidHttpUrl(data.sourceUrl, 1000)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 220
+        && data.summary is string && data.summary.size() <= 1200
+        && isValidHttpUrl(data.eventUrl, 1000)
+        && isOptionalHttpUrl(data.applyUrl, 1000)
+        && isOptionalHttpUrl(data.groundingUrl, 1000)
+        && (!('imageUrl' in data) || isOptionalHttpUrl(data.imageUrl, 1000))
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 48
+        && isBoundedStringList(data.tags, 4, 40)
+        && data.startDate is string && data.startDate.size() <= 32
+        && data.endDate is string && data.endDate.size() <= 32
+        && data.dateDisplay is string && data.dateDisplay.size() <= 100
+        && data.applicationDeadline is string && data.applicationDeadline.size() <= 32
+        && data.deadlineDisplay is string && data.deadlineDisplay.size() <= 100
+        && data.location is string && data.location.size() <= 140
+        && data.format in ['in-person', 'online', 'hybrid', 'unspecified']
+        && data.cost is string && data.cost.size() <= 80
+        && data.seen is bool
+        && (data.seenAt == null || data.seenAt is timestamp)
+        && data.saved is bool
+        && (data.savedAt == null || data.savedAt is timestamp)
+        && data.applicationStatus in ['none', 'interested', 'applied', 'archived']
+        && (data.appliedAt == null || data.appliedAt is timestamp)
+        && data.userNote is string && data.userNote.size() <= 800
+        && data.contentFingerprint is string && data.contentFingerprint.size() >= 1 && data.contentFingerprint.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSyncLog(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'sourceId', 'sourceName', 'method',
+          'outcome', 'newCount', 'updatedCount', 'message', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'sourceId', 'sourceName', 'method',
+          'outcome', 'newCount', 'updatedCount', 'message', 'createdAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && isValidId(data.sourceId)
+        && data.sourceName is string && data.sourceName.size() >= 1 && data.sourceName.size() <= 120
+        && data.method in [
+          'direct',
+          'url-context',
+          'search-grounding',
+          'unchanged',
+          'browser-clip',
+          'pasted-content',
+          'screenshot-vision',
+          'authenticated-fetch'
+        ]
+        && data.outcome in ['updated', 'unchanged', 'error']
+        && data.newCount is int && data.newCount >= 0 && data.newCount <= 500
+        && data.updatedCount is int && data.updatedCount >= 0 && data.updatedCount <= 500
+        && data.message is string && data.message.size() <= 300
+        && data.createdAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Refresh display identity fields from Google sign-in
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoUrl', 'updatedAt']) ||
+          // Action: Update reading and auto-sync preferences
+          incoming().diff(existing()).affectedKeys().hasOnly(['autoMarkOnScroll', 'scrollDwellMs', 'autoSyncOnVisit', 'updatedAt']) ||
+          // Action: Update pinned and custom interest categories
+          incoming().diff(existing()).affectedKeys().hasOnly(['pinnedCategories', 'customCategories', 'updatedAt']) ||
+          // Action: Single preference toggles
+          incoming().diff(existing()).affectedKeys().hasOnly(['autoMarkOnScroll', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['scrollDwellMs', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['autoSyncOnVisit', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['pinnedCategories', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['customCategories', 'updatedAt'])
+        );
+
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId);
+
+      // Monitored website sources
+      match /sources/{sourceId} {
+        allow get: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(sourceId)
+          && existing().ownerId == request.auth.uid
+          && hasParentUser(userId);
+
+        allow list: if isOwner(userId)
+          && isValidId(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(sourceId)
+          && isValidSource(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && incoming().lastCheckedAt == null
+          && incoming().lastUpdatedAt == null
+          && incoming().eventCount == 0
+          && hasParentUser(userId);
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(sourceId)
+          && isValidSource(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Edit source details
+            incoming().diff(existing()).affectedKeys().hasOnly(['url', 'domain', 'name', 'notes', 'accessMode', 'checkIntervalHours', 'defaultCategory', 'status', 'updatedAt']) ||
+            // Action: Pause or resume source
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) ||
+            // Action: Disconnect or clear persistent login session
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['sessionStatus', 'sessionHint', 'encryptedSession', 'checkIntervalHours', 'lastSyncSummary', 'updatedAt'])
+              && incoming().sessionStatus == 'none'
+              && incoming().encryptedSession == ''
+            ) ||
+            // Action: Record AI scan result (and optional encrypted session connect/refresh/expiry) with strict server timestamps
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'accessMode', 'sessionStatus', 'sessionHint', 'encryptedSession',
+                'checkIntervalHours', 'lastCheckedAt', 'lastUpdatedAt', 'lastContentHash',
+                'lastSyncSummary', 'eventCount', 'updatedAt'
+              ])
+              && incoming().lastCheckedAt == request.time
+              && (incoming().lastUpdatedAt == existing().lastUpdatedAt || incoming().lastUpdatedAt == request.time)
+            )
+          )
+          && hasParentUser(userId);
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(sourceId)
+          && existing().ownerId == request.auth.uid
+          && hasParentUser(userId);
+      }
+
+      // Aggregated events
+      match /events/{eventId} {
+        allow get: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(eventId)
+          && existing().ownerId == request.auth.uid
+          && hasParentUser(userId);
+
+        allow list: if isOwner(userId)
+          && isValidId(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(eventId)
+          && isValidEvent(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && incoming().seen == false
+          && incoming().seenAt == null
+          && hasParentUser(userId)
+          && hasParentSource(userId, incoming().sourceId);
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(eventId)
+          && isValidEvent(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().sourceId == existing().sourceId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Mark seen or restore unseen
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['seen', 'seenAt', 'updatedAt'])
+              && ((incoming().seen == true && incoming().seenAt == request.time) || (incoming().seen == false && incoming().seenAt == null))
+            ) ||
+            // Action: Toggle saved bookmark
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['saved', 'savedAt', 'updatedAt'])
+              && ((incoming().saved == true && incoming().savedAt == request.time) || (incoming().saved == false && incoming().savedAt == null))
+            ) ||
+            // Action: Update application status
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['applicationStatus', 'appliedAt', 'updatedAt'])
+              && ((incoming().applicationStatus == 'applied' && incoming().appliedAt == request.time) || (incoming().applicationStatus != 'applied' && incoming().appliedAt == null))
+            ) ||
+            // Action: Update saved bookmark and application status together
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['saved', 'savedAt', 'applicationStatus', 'appliedAt', 'updatedAt'])
+              && ((incoming().saved == true && (incoming().savedAt == request.time || incoming().savedAt == existing().savedAt)) || (incoming().saved == false && incoming().savedAt == null))
+              && ((incoming().applicationStatus == 'applied' && (incoming().appliedAt == request.time || incoming().appliedAt == existing().appliedAt)) || (incoming().applicationStatus != 'applied' && incoming().appliedAt == null))
+            ) ||
+            // Action: Edit personal application note
+            incoming().diff(existing()).affectedKeys().hasOnly(['userNote', 'updatedAt']) ||
+            // Action: Re-categorize event manually
+            incoming().diff(existing()).affectedKeys().hasOnly(['category', 'updatedAt']) ||
+            // Action: AI refresh updates extracted details without overwriting seen/saved state
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'sourceName', 'title', 'summary', 'eventUrl', 'applyUrl', 'groundingUrl', 'imageUrl',
+              'category', 'tags', 'startDate', 'endDate', 'dateDisplay',
+              'applicationDeadline', 'deadlineDisplay', 'location', 'format',
+              'cost', 'contentFingerprint', 'updatedAt'
+            ])
+          )
+          && hasParentUser(userId);
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(eventId)
+          && existing().ownerId == request.auth.uid
+          && hasParentUser(userId);
+      }
+
+      // Immutable sync logs
+      match /syncLogs/{logId} {
+        allow get: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(logId)
+          && existing().ownerId == request.auth.uid
+          && hasParentUser(userId);
+
+        allow list: if isOwner(userId)
+          && isValidId(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(logId)
+          && isValidSyncLog(incoming(), userId)
+          && incoming().createdAt == request.time
+          && hasParentUser(userId)
+          && hasParentSource(userId, incoming().sourceId);
+
+        allow update: if false;
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(logId)
+          && existing().ownerId == request.auth.uid
+          && hasParentUser(userId);
+      }
+    }
+  }
+}
