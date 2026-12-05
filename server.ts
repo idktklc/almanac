@@ -712,6 +712,7 @@ function looksLikeLoginWallHtml(cleanedText: string, title: string): boolean {
 async function guardedFetchPage(
   initialUrl: string,
   ephemeralHeaders?: EphemeralAuthHeaders,
+  timeoutMs = 12_000,
 ): Promise<DirectFetchResult> {
   const initialOrigin = (() => {
     try {
@@ -761,7 +762,7 @@ async function guardedFetchPage(
         method: usePost ? 'POST' : 'GET',
         body: usePost && ephemeralHeaders?.requestBody ? ephemeralHeaders.requestBody : undefined,
         redirect: 'manual',
-        signal: AbortSignal.timeout(12_000),
+        signal: AbortSignal.timeout(timeoutMs),
         headers,
       });
 
@@ -945,6 +946,190 @@ function safeResolveHttpUrl(candidate: string | undefined, baseUrl: string): str
   }
 }
 
+const NON_CONTENT_IMAGE_RE =
+  /\.(svg|ico)(\?|$)|\/(favicon|apple-touch-icon|android-chrome|mstile|mask-icon)|(?:^|[\/_.-])(favicon|pixel|tracker|spacer|sprite|1x1|blank|transparent|spinner|loader|placeholder)(?:[\/_.-]|$)|(?:^|\/)(?:site-?|brand-?|nav-?|header-?|footer-?)?logo(?:[-_.\d]*(?:dark|light|white|black|sm|small|icon|mark)?)?\.(?:png|jpe?g|webp|gif)(?:\?|$)/i;
+
+function isLikelyContentImageUrl(url: string): boolean {
+  if (!url || !/^https?:\/\//i.test(url)) return false;
+  if (NON_CONTENT_IMAGE_RE.test(url)) return false;
+  return true;
+}
+
+function unwrapNextImageUrl(resolved: string, baseUrl: string): string {
+  try {
+    const parsed = new URL(resolved);
+    if (parsed.pathname.endsWith('/_next/image')) {
+      const inner = parsed.searchParams.get('url');
+      if (inner) {
+        const unwrapped = safeResolveHttpUrl(inner, baseUrl);
+        if (unwrapped) return unwrapped;
+      }
+    }
+  } catch {
+    // Keep original resolved URL
+  }
+  return resolved;
+}
+
+function resolveCandidateImageUrl(raw: string | undefined, baseUrl: string): string {
+  if (!raw) return '';
+  const cleaned = decodeHtmlEntities(raw).trim();
+  if (!cleaned || /^data:/i.test(cleaned) || /^blob:/i.test(cleaned)) return '';
+  const resolved = safeResolveHttpUrl(cleaned, baseUrl);
+  if (!resolved) return '';
+  const unwrapped = unwrapNextImageUrl(resolved, baseUrl);
+  return isLikelyContentImageUrl(unwrapped) ? unwrapped : '';
+}
+
+function pickBestUrlFromSrcset(srcset: string, baseUrl: string): string {
+  if (!srcset) return '';
+  const decoded = decodeHtmlEntities(srcset).trim();
+  if (!decoded) return '';
+
+  // Split srcset entries without breaking commas inside CDN transform paths (e.g. w_800,h_450)
+  const parts = decoded.split(/,\s+(?=(?:https?:\/\/|\/|\.\/))/);
+  let bestUrl = '';
+  let bestScore = -1;
+
+  for (const part of parts) {
+    const tokens = part.trim().split(/\s+/);
+    const rawUrl = tokens[0];
+    if (!rawUrl) continue;
+    const candidate = resolveCandidateImageUrl(rawUrl, baseUrl);
+    if (!candidate) continue;
+
+    let score = 0;
+    const descriptor = tokens[1] || '';
+    const wMatch = descriptor.match(/^(\d+)w$/i);
+    const xMatch = descriptor.match(/^(\d+(?:\.\d+)?)x$/i);
+    if (wMatch) {
+      score = Number(wMatch[1]);
+    } else if (xMatch) {
+      score = Math.round(Number(xMatch[1]) * 400);
+    }
+    if (score >= bestScore) {
+      bestScore = score;
+      bestUrl = candidate;
+    }
+  }
+
+  return bestUrl;
+}
+
+function extractAttrValue(tag: string, attrName: string): string {
+  const re = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i');
+  const match = tag.match(re);
+  return match ? (match[1] ?? match[2] ?? '').trim() : '';
+}
+
+function extractBestImgUrlFromTag(imgTag: string, baseUrl: string): string {
+  const singleAttrs = ['data-src', 'data-lazy-src', 'data-original', 'data-image', 'data-url'];
+  for (const attr of singleAttrs) {
+    const val = extractAttrValue(imgTag, attr);
+    const candidate = resolveCandidateImageUrl(val, baseUrl);
+    if (candidate) return candidate;
+  }
+
+  const srcsetAttrs = ['data-srcset', 'srcset'];
+  for (const attr of srcsetAttrs) {
+    const val = extractAttrValue(imgTag, attr);
+    const candidate = pickBestUrlFromSrcset(val, baseUrl);
+    if (candidate) return candidate;
+  }
+
+  const srcVal = extractAttrValue(imgTag, 'src');
+  return resolveCandidateImageUrl(srcVal, baseUrl);
+}
+
+function extractJsonLdImageCandidate(node: unknown, baseUrl: string): string {
+  if (!node || typeof node !== 'object') return '';
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const found = extractJsonLdImageCandidate(item, baseUrl);
+      if (found) return found;
+    }
+    return '';
+  }
+
+  const record = node as Record<string, unknown>;
+  const imgField = record.image ?? record.thumbnailUrl;
+  if (typeof imgField === 'string') {
+    const candidate = resolveCandidateImageUrl(imgField, baseUrl);
+    if (candidate) return candidate;
+  } else if (Array.isArray(imgField)) {
+    for (const entry of imgField) {
+      if (typeof entry === 'string') {
+        const candidate = resolveCandidateImageUrl(entry, baseUrl);
+        if (candidate) return candidate;
+      } else if (entry && typeof entry === 'object' && typeof (entry as { url?: unknown }).url === 'string') {
+        const candidate = resolveCandidateImageUrl((entry as { url: string }).url, baseUrl);
+        if (candidate) return candidate;
+      }
+    }
+  } else if (imgField && typeof imgField === 'object' && typeof (imgField as { url?: unknown }).url === 'string') {
+    const candidate = resolveCandidateImageUrl((imgField as { url: string }).url, baseUrl);
+    if (candidate) return candidate;
+  }
+
+  if (Array.isArray(record['@graph'])) {
+    return extractJsonLdImageCandidate(record['@graph'], baseUrl);
+  }
+  return '';
+}
+
+function extractMetaImageFromHtml(html: string, baseUrl: string): string {
+  const headSlice = html.slice(0, 60_000);
+
+  // 1. Check OpenGraph & Twitter card meta tags (attributes in any order)
+  const metaMatches = headSlice.match(/<meta\b[^>]*>/gi) || [];
+  const prioritizedKeys = [
+    'og:image:secure_url',
+    'og:image',
+    'twitter:image:src',
+    'twitter:image',
+  ];
+  const foundByKey = new Map<string, string>();
+  for (const tag of metaMatches) {
+    const key = (extractAttrValue(tag, 'property') || extractAttrValue(tag, 'name')).toLowerCase();
+    if (!prioritizedKeys.includes(key)) continue;
+    const content = extractAttrValue(tag, 'content');
+    const candidate = resolveCandidateImageUrl(content, baseUrl);
+    if (candidate && !foundByKey.has(key)) {
+      foundByKey.set(key, candidate);
+    }
+  }
+  for (const key of prioritizedKeys) {
+    const val = foundByKey.get(key);
+    if (val) return val;
+  }
+
+  // 2. Check <link rel="image_src" href="...">
+  const linkMatches = headSlice.match(/<link\b[^>]*>/gi) || [];
+  for (const tag of linkMatches) {
+    const rel = extractAttrValue(tag, 'rel').toLowerCase();
+    if (rel === 'image_src') {
+      const href = extractAttrValue(tag, 'href');
+      const candidate = resolveCandidateImageUrl(href, baseUrl);
+      if (candidate) return candidate;
+    }
+  }
+
+  // 3. Check JSON-LD "image" field on the detail page
+  const ldRegex = /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  let ldMatch: RegExpExecArray | null;
+  while ((ldMatch = ldRegex.exec(html.slice(0, 120_000))) !== null) {
+    try {
+      const parsed = JSON.parse(ldMatch[1].trim());
+      const candidate = extractJsonLdImageCandidate(parsed, baseUrl);
+      if (candidate) return candidate;
+    } catch {
+      // Ignore malformed JSON-LD blocks
+    }
+  }
+
+  return '';
+}
+
 function extractPageDigest(raw: string, baseUrl: string, contentType: string): {
   title: string;
   jsonLd: string;
@@ -978,6 +1163,32 @@ function extractPageDigest(raw: string, baseUrl: string, contentType: string): {
     if (jsonLdBlocks.join('\n').length > 22_000) break;
   }
 
+  // Also inspect Next.js SSR __NEXT_DATA__ payloads so event objects & image URLs aren't discarded
+  const nextDataMatch = raw.match(
+    /<script[^>]*id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i,
+  );
+  if (nextDataMatch?.[1]) {
+    try {
+      const parsedNext = JSON.parse(nextDataMatch[1].trim()) as {
+        props?: { pageProps?: unknown };
+      };
+      const pageProps = parsedNext?.props?.pageProps;
+      if (pageProps && typeof pageProps === 'object') {
+        const serialized = JSON.stringify(pageProps);
+        if (
+          serialized.length > 80 &&
+          /event|opportunity|opportunities|hackathon|conference|workshop|fellowship|startDate|deadline|image|thumbnail|banner|cover/i.test(
+            serialized,
+          )
+        ) {
+          jsonLdBlocks.push(serialized.slice(0, 18_000));
+        }
+      }
+    } catch {
+      // Ignore malformed __NEXT_DATA__
+    }
+  }
+
   const titleMatch = raw.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
   const title = titleMatch ? decodeHtmlEntities(titleMatch[1].replace(/\s+/g, ' ').trim()).slice(0, 140) : '';
 
@@ -990,26 +1201,50 @@ function extractPageDigest(raw: string, baseUrl: string, contentType: string): {
     .replace(/<svg[\s\S]*?<\/svg>/gi, ' ')
     .replace(/<iframe[\s\S]*?<\/iframe>/gi, ' ');
 
-  // Preserve likely event thumbnail / banner image URLs inline so AI can attach imageUrl
+  // Preserve <picture> elements as a single best [IMG: ...] token
+  stripped = stripped.replace(/<picture\b[^>]*>([\s\S]*?)<\/picture>/gi, (_m, inner: string) => {
+    const imgMatch = inner.match(/<img\b[^>]*>/i);
+    if (imgMatch) {
+      const fromImg = extractBestImgUrlFromTag(imgMatch[0], baseUrl);
+      if (fromImg) return ` [IMG: ${fromImg}] `;
+    }
+    const sourceMatches = inner.match(/<source\b[^>]*>/gi) || [];
+    for (const sTag of sourceMatches) {
+      const srcset = extractAttrValue(sTag, 'data-srcset') || extractAttrValue(sTag, 'srcset');
+      const fromSrcset = pickBestUrlFromSrcset(srcset, baseUrl);
+      if (fromSrcset) return ` [IMG: ${fromSrcset}] `;
+    }
+    return ' ';
+  });
+
+  // Preserve likely event thumbnail / banner image URLs inline (handling data-src, srcset, Next.js /_next/image)
+  stripped = stripped.replace(/<img\b[^>]*>/gi, (imgTag: string) => {
+    const best = extractBestImgUrlFromTag(imgTag, baseUrl);
+    return best ? ` [IMG: ${best}] ` : ' ';
+  });
+
+  // Preserve inline CSS background-image URLs used on card hero divs
   stripped = stripped.replace(
-    /<img\b[^>]*\b(?:src|data-src)=["']([^"']+)["'][^>]*>/gi,
-    (_m, src: string) => {
-      const resolved = safeResolveHttpUrl(src, baseUrl);
-      if (!resolved) return ' ';
-      if (/\.(svg|ico)(\?|$)|favicon|pixel|tracker|spacer|sprite|1x1/i.test(resolved)) return ' ';
-      return ` [IMG: ${resolved}] `;
+    /<([a-z0-9]+)\b[^>]*\bstyle\s*=\s*(?:"([^"]*background-image[^"]*)"|'([^']*background-image[^']*)')[^>]*>/gi,
+    (fullTag: string, _tagName: string, styleDouble?: string, styleSingle?: string) => {
+      const styleVal = styleDouble ?? styleSingle ?? '';
+      const bgMatch = styleVal.match(/background-image\s*:\s*url\(\s*(?:['"]?)([^'")]+)(?:['"]?)\s*\)/i);
+      if (!bgMatch?.[1]) return fullTag;
+      const best = resolveCandidateImageUrl(bgMatch[1], baseUrl);
+      return best ? `${fullTag} [IMG: ${best}] ` : fullTag;
     },
   );
 
-  // Preserve anchor hrefs inline so the model can extract real event links
+  // Preserve anchor hrefs inline (excluding [IMG: ...] tokens from label length limits)
   stripped = stripped.replace(
     /<a\b[^>]*href=["']([^"'#]+)["'][^>]*>([\s\S]*?)<\/a>/gi,
     (_m, href: string, inner: string) => {
-      const label = decodeHtmlEntities(inner.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
-      if (!label || label.length > 180) return ` ${label} `;
+      const rawLabel = decodeHtmlEntities(inner.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+      const textOnly = rawLabel.replace(/\[IMG:\s*[^\]]+\]/g, '').replace(/\s+/g, ' ').trim();
+      if (!rawLabel || textOnly.length > 260) return ` ${rawLabel} `;
       const resolved = safeResolveHttpUrl(href, baseUrl);
-      if (!resolved) return ` ${label} `;
-      return ` ${label} [URL: ${resolved}] `;
+      if (!resolved) return ` ${rawLabel} `;
+      return ` ${rawLabel} [URL: ${resolved}] `;
     },
   );
 
@@ -1025,7 +1260,7 @@ function extractPageDigest(raw: string, baseUrl: string, contentType: string): {
     .filter((line) => line.length >= 2);
 
   const cleanedText = cleanedLines.join('\n').slice(0, 48_000);
-  const jsonLd = jsonLdBlocks.join('\n---\n').slice(0, 22_000);
+  const jsonLd = jsonLdBlocks.join('\n---\n').slice(0, 28_000);
 
   const combinedForHash = `${jsonLd}\n${cleanedText}`
     .replace(/\b\d{1,2}:\d{2}(:\d{2})?\s*(am|pm|utc|gmt)?\b/gi, '')
@@ -1145,14 +1380,10 @@ function normalizeExtractedEvents(
       typeof item.applyUrl === 'string' ? item.applyUrl : '',
       sourceUrl,
     );
-    const rawImageCandidate = safeResolveHttpUrl(
+    const resolvedImageUrl = resolveCandidateImageUrl(
       typeof item.imageUrl === 'string' ? item.imageUrl : '',
       sourceUrl,
     );
-    const resolvedImageUrl =
-      rawImageCandidate && !/\.(svg|ico)(\?|$)|favicon|pixel|spacer/i.test(rawImageCandidate)
-        ? rawImageCandidate
-        : '';
 
     const rawCat = cleanStr(item.category, 48);
     const matchedCat =
@@ -1246,6 +1477,91 @@ function normalizeExtractedEvents(
   }
 
   return results;
+}
+
+function clearRepeatedSiteImages(events: NormalizedEvent[]): void {
+  const counts = new Map<string, number>();
+  for (const ev of events) {
+    if (!ev.imageUrl) continue;
+    counts.set(ev.imageUrl, (counts.get(ev.imageUrl) || 0) + 1);
+  }
+  for (const ev of events) {
+    if (ev.imageUrl && (counts.get(ev.imageUrl) || 0) >= 3) {
+      ev.imageUrl = '';
+    }
+  }
+}
+
+async function enrichMissingEventImages(
+  events: NormalizedEvent[],
+  sourceUrl: string,
+  authHeaders?: EphemeralAuthHeaders,
+): Promise<NormalizedEvent[]> {
+  if (events.length === 0) return events;
+
+  // Step A: Strip generic site-wide logos/banners repeated across 3+ distinct events
+  clearRepeatedSiteImages(events);
+
+  const normSource = normalizeUrlForKey(sourceUrl);
+  const sourceOrigin = (() => {
+    try {
+      return new URL(sourceUrl).origin;
+    } catch {
+      return '';
+    }
+  })();
+
+  // Always use GET (never replay a listing POST body) and only forward auth headers to same-origin pages
+  const safeGetAuthHeaders: EphemeralAuthHeaders | undefined = authHeaders
+    ? {
+        cookie: authHeaders.cookie,
+        authorization: authHeaders.authorization,
+        extraHeaders: authHeaders.extraHeaders,
+        method: 'GET',
+      }
+    : undefined;
+
+  // Step B: For up to 8 events missing an image that have a dedicated eventUrl, fetch og:image / twitter:image / JSON-LD image
+  const candidates = events
+    .filter((ev) => !ev.imageUrl && ev.eventUrl && normalizeUrlForKey(ev.eventUrl) !== normSource)
+    .slice(0, 8);
+
+  if (candidates.length === 0) return events;
+
+  let cursor = 0;
+  const workerCount = Math.min(3, candidates.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < candidates.length) {
+        const ev = candidates[cursor++];
+        try {
+          const evOrigin = new URL(ev.eventUrl).origin;
+          const headersForPage =
+            safeGetAuthHeaders && sourceOrigin && evOrigin === sourceOrigin
+              ? safeGetAuthHeaders
+              : undefined;
+          const page = await guardedFetchPage(ev.eventUrl, headersForPage, 4500);
+          if (
+            page.ok &&
+            page.body &&
+            !page.redirectedToLogin &&
+            (!page.contentType || page.contentType.includes('html'))
+          ) {
+            const metaImg = extractMetaImageFromHtml(page.body, page.finalUrl);
+            if (metaImg) {
+              ev.imageUrl = metaImg;
+            }
+          }
+        } catch {
+          // Best-effort enrichment — never block or fail the scan
+        }
+      }
+    }),
+  );
+
+  // Step C: Re-check for generic default og:image shared across 3+ distinct event detail pages
+  clearRepeatedSiteImages(events);
+  return events;
 }
 
 function parseJsonFromModelText(text: string | undefined): {
@@ -1416,10 +1732,11 @@ async function runDirectExtraction(
     'Rules:',
     '- NEVER invent, extrapolate, or fabricate events that are not explicitly present in the content below.',
     '- Prioritize upcoming, currently open, or newly published listings; omit clearly expired historical archives unless there are no upcoming events listed.',
-    '- Use exact [URL: ...] values from the text for eventUrl / applyUrl and exact [IMG: ...] or JSON-LD image URLs for imageUrl whenever available (never guess an image URL).',
+    '- Use exact [URL: ...] values from the text for eventUrl / applyUrl.',
+    '- For imageUrl, ONLY use an exact [IMG: ...] or structured JSON image URL that directly belongs to that specific event card/item. NEVER reuse a site logo, navigation icon, or another event\'s image; if an event has no dedicated image on this page, leave imageUrl as "".',
     '- Keep summaries crisp, neutral, and editorial (2-3 clear sentences explaining what the event offers and who it is for).',
     '- If the page contains no event listings, return an empty events array.',
-    digest.jsonLd ? `\n--- STRUCTURED JSON-LD ---\n${digest.jsonLd}` : '',
+    digest.jsonLd ? `\n--- STRUCTURED JSON / NEXT_DATA ---\n${digest.jsonLd}` : '',
     `\n--- PAGE CONTENT ---\n${digest.cleanedText}`,
   ]
     .filter(Boolean)
@@ -1454,6 +1771,7 @@ async function runUrlContextExtraction(
     `Choose each event's category strictly from: ${allowedCategories.join(', ')}.`,
     'Rules:',
     '- Do NOT fabricate or guess events that are not on the page. If unreadable or no events exist, return {"events": []}.',
+    '- Include each event\'s dedicated eventUrl and specific cover imageUrl only when explicitly present for that exact event (never guess URLs or reuse a generic site logo; leave imageUrl "" if unsure).',
     '- Respond with ONLY a raw JSON object of shape:',
     '{"siteName":"...","events":[{"title":"","summary":"","eventUrl":"","applyUrl":"","imageUrl":"","category":"","tags":[""],"startDate":"YYYY-MM-DD or empty","endDate":"","dateDisplay":"","applicationDeadline":"YYYY-MM-DD or empty","deadlineDisplay":"","location":"","format":"in-person|online|hybrid|unspecified","cost":""}]}',
   ]
@@ -1718,13 +2036,21 @@ app.post('/api/sources/scan', requireAuth, async (req: AuthedRequest, res: Respo
         defaultCategory,
         todayIso,
       );
-      const events = normalizeExtractedEvents(
-        extracted.events,
-        sourceId,
+      const events = await enrichMissingEventImages(
+        normalizeExtractedEvents(
+          extracted.events,
+          sourceId,
+          normalizedSourceUrl,
+          allowedCategories,
+          defaultCategory,
+          '',
+        ),
         normalizedSourceUrl,
-        allowedCategories,
-        defaultCategory,
-        '',
+        {
+          cookie: mergedCookie || storedSession.cookie,
+          authorization: storedSession.authorization,
+          extraHeaders: storedSession.extraHeaders,
+        },
       );
 
       res.json({
@@ -1851,13 +2177,17 @@ app.post('/api/sources/scan', requireAuth, async (req: AuthedRequest, res: Respo
     }
 
     const fallbackGroundingUrl = groundingSources[0]?.uri || '';
-    const events = normalizeExtractedEvents(
-      rawEvents,
-      sourceId,
-      fetchResult.ok ? fetchResult.finalUrl : normalizedSourceUrl,
-      allowedCategories,
-      defaultCategory,
-      fallbackGroundingUrl,
+    const resolvedSourceBase = fetchResult.ok ? fetchResult.finalUrl : normalizedSourceUrl;
+    const events = await enrichMissingEventImages(
+      normalizeExtractedEvents(
+        rawEvents,
+        sourceId,
+        resolvedSourceBase,
+        allowedCategories,
+        defaultCategory,
+        fallbackGroundingUrl,
+      ),
+      resolvedSourceBase,
     );
 
     if (events.length === 0 && detectedLoginWall) {
@@ -1998,16 +2328,23 @@ app.post('/api/sources/connect-session', requireAuth, async (req: AuthedRequest,
       defaultCategory,
       todayIso,
     );
-    const events = normalizeExtractedEvents(
-      extracted.events,
-      sourceId,
-      normalizedSourceUrl,
-      allowedCategories,
-      defaultCategory,
-      '',
-    );
-
     const { cookie: mergedCookie } = mergeSetCookies(cookie || undefined, fetchResult.setCookies);
+    const events = await enrichMissingEventImages(
+      normalizeExtractedEvents(
+        extracted.events,
+        sourceId,
+        normalizedSourceUrl,
+        allowedCategories,
+        defaultCategory,
+        '',
+      ),
+      normalizedSourceUrl,
+      {
+        cookie: mergedCookie || cookie || undefined,
+        authorization: authorization || undefined,
+        extraHeaders,
+      },
+    );
     const encryptedSession = encryptStoredSession(uid, sourceId, {
       fetchUrl: validatedFetchUrl.toString(),
       origin: validatedFetchUrl.origin,
@@ -2271,13 +2608,16 @@ app.post(
         contentHash = digest.contentHash;
       }
 
-      const events = normalizeExtractedEvents(
-        rawEvents,
-        sourceId,
+      const events = await enrichMissingEventImages(
+        normalizeExtractedEvents(
+          rawEvents,
+          sourceId,
+          baseUrlForResolve,
+          allowedCategories,
+          defaultCategory,
+          '',
+        ),
         baseUrlForResolve,
-        allowedCategories,
-        defaultCategory,
-        '',
       );
 
       if (events.length === 0) {

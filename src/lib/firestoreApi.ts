@@ -565,8 +565,12 @@ async function persistScannedEventsBatch(
   sessionOptions?: SessionPatchOptions,
 ): Promise<ScanSourceResult> {
   const existingById = new Map<string, AggregatedEvent>();
+  const existingImageCounts = new Map<string, number>();
   for (const ev of existingSourceEvents) {
     existingById.set(ev.id, ev);
+    if (ev.imageUrl) {
+      existingImageCounts.set(ev.imageUrl, (existingImageCounts.get(ev.imageUrl) || 0) + 1);
+    }
   }
 
   const batch = writeBatch(db);
@@ -627,30 +631,39 @@ async function persistScannedEventsBatch(
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-    } else if (existing.contentFingerprint !== incoming.contentFingerprint) {
-      updatedCount += 1;
-      // Only update AI-extracted fields — preserve user's seen, saved, applicationStatus, and note!
-      batch.update(evRef, {
-        sourceName: truncate(source.name, LIMITS.sourceName),
-        title,
-        summary: truncate(incoming.summary, LIMITS.summary),
-        eventUrl: eventUrl.slice(0, LIMITS.url),
-        applyUrl: applyUrl.slice(0, LIMITS.url),
-        groundingUrl: groundingUrl.slice(0, LIMITS.url),
-        imageUrl: imageUrl.slice(0, LIMITS.url),
-        category,
-        tags,
-        startDate: truncate(incoming.startDate, LIMITS.isoDate),
-        endDate: truncate(incoming.endDate, LIMITS.isoDate),
-        dateDisplay: truncate(incoming.dateDisplay, LIMITS.dateDisplay) || 'Date TBA',
-        applicationDeadline: truncate(incoming.applicationDeadline, LIMITS.isoDate),
-        deadlineDisplay: truncate(incoming.deadlineDisplay, LIMITS.dateDisplay),
-        location: truncate(incoming.location, LIMITS.location) || 'Location TBA',
-        format,
-        cost: truncate(incoming.cost, LIMITS.cost),
-        contentFingerprint: truncate(incoming.contentFingerprint, LIMITS.contentHash) || existing.contentFingerprint,
-        updatedAt: serverTimestamp(),
-      });
+    } else {
+      const incomingImage = imageUrl.slice(0, LIMITS.url);
+      const existingImage = existing.imageUrl || '';
+      const existingWasRepeatedLogo =
+        Boolean(existingImage) && (existingImageCounts.get(existingImage) || 0) >= 3;
+      const nextImageUrl = incomingImage || (existingWasRepeatedLogo ? '' : existingImage);
+      const imageChanged = nextImageUrl !== existingImage;
+
+      if (existing.contentFingerprint !== incoming.contentFingerprint || imageChanged) {
+        updatedCount += 1;
+        // Only update AI-extracted fields — preserve user's seen, saved, applicationStatus, and note!
+        batch.update(evRef, {
+          sourceName: truncate(source.name, LIMITS.sourceName),
+          title,
+          summary: truncate(incoming.summary, LIMITS.summary),
+          eventUrl: eventUrl.slice(0, LIMITS.url),
+          applyUrl: applyUrl.slice(0, LIMITS.url),
+          groundingUrl: groundingUrl.slice(0, LIMITS.url),
+          imageUrl: nextImageUrl,
+          category,
+          tags,
+          startDate: truncate(incoming.startDate, LIMITS.isoDate),
+          endDate: truncate(incoming.endDate, LIMITS.isoDate),
+          dateDisplay: truncate(incoming.dateDisplay, LIMITS.dateDisplay) || 'Date TBA',
+          applicationDeadline: truncate(incoming.applicationDeadline, LIMITS.isoDate),
+          deadlineDisplay: truncate(incoming.deadlineDisplay, LIMITS.dateDisplay),
+          location: truncate(incoming.location, LIMITS.location) || 'Location TBA',
+          format,
+          cost: truncate(incoming.cost, LIMITS.cost),
+          contentFingerprint: truncate(incoming.contentFingerprint, LIMITS.contentHash) || existing.contentFingerprint,
+          updatedAt: serverTimestamp(),
+        });
+      }
     }
   }
 
