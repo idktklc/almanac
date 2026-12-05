@@ -403,14 +403,37 @@ function hasAuthBearingExtraHeader(extraHeaders?: Record<string, string>): boole
 }
 
 // --- Server-Side AES-256-GCM Session Vault (Never persisted in plaintext) ---
+// Uses SESSION_ENCRYPTION_KEY when configured; otherwise derives a deterministic
+// server-side-only 256-bit key from server secrets so saved sessions survive
+// server restarts and Cloud Run scale-to-zero cold starts automatically.
 const EPHEMERAL_FALLBACK_VAULT_KEY = crypto.randomBytes(32);
+
+function deriveFallbackServerVaultKey(): Buffer {
+  const serverSecret = process.env.GEMINI_API_KEY?.trim();
+  if (serverSecret) {
+    return crypto
+      .createHash('sha256')
+      .update(`almanac-session-vault-v2|${FIREBASE_PROJECT_ID}|${serverSecret}`, 'utf8')
+      .digest();
+  }
+  return EPHEMERAL_FALLBACK_VAULT_KEY;
+}
 
 function getSessionVaultKey(): Buffer {
   const configured = process.env.SESSION_ENCRYPTION_KEY?.trim();
-  if (configured && configured.length >= 16) {
+  if (configured && configured.length >= 8) {
     return crypto.createHash('sha256').update(configured, 'utf8').digest();
   }
-  return EPHEMERAL_FALLBACK_VAULT_KEY;
+  return deriveFallbackServerVaultKey();
+}
+
+function getCandidateSessionVaultKeys(): Buffer[] {
+  const primary = getSessionVaultKey();
+  const fallback = deriveFallbackServerVaultKey();
+  if (primary.equals(fallback)) {
+    return [primary];
+  }
+  return [primary, fallback];
 }
 
 interface StoredSessionPayload {
@@ -447,51 +470,59 @@ function decryptStoredSession(
   uid: string,
   sourceId: string,
   blob: string,
-): StoredSessionPayload | null {
+): { payload: StoredSessionPayload; usedFallbackKey: boolean } | null {
   if (typeof blob !== 'string' || !blob.startsWith('enc:v1:') || blob.length > 16000) {
     return null;
   }
   const parts = blob.split(':');
   if (parts.length !== 5) return null;
   const [, , ivB64, tagB64, dataB64] = parts;
-  try {
-    const key = getSessionVaultKey();
-    const iv = Buffer.from(ivB64, 'base64');
-    const tag = Buffer.from(tagB64, 'base64');
-    const ciphertext = Buffer.from(dataB64, 'base64');
-    if (iv.length !== 12 || tag.length !== 16 || ciphertext.length === 0) return null;
-    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-    decipher.setAAD(Buffer.from(`${uid}|${sourceId}`, 'utf8'));
-    decipher.setAuthTag(tag);
-    const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
-    const parsed = JSON.parse(decrypted) as Partial<StoredSessionPayload>;
-    const safeExtra = sanitizeExtraHeaders(parsed.extraHeaders);
-    if (
-      typeof parsed.fetchUrl !== 'string' ||
-      typeof parsed.origin !== 'string' ||
-      (!parsed.cookie && !parsed.authorization && !hasAuthBearingExtraHeader(safeExtra))
-    ) {
-      return null;
+  const iv = Buffer.from(ivB64, 'base64');
+  const tag = Buffer.from(tagB64, 'base64');
+  const ciphertext = Buffer.from(dataB64, 'base64');
+  if (iv.length !== 12 || tag.length !== 16 || ciphertext.length === 0) return null;
+
+  const candidateKeys = getCandidateSessionVaultKeys();
+  for (let i = 0; i < candidateKeys.length; i++) {
+    const key = candidateKeys[i];
+    try {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+      decipher.setAAD(Buffer.from(`${uid}|${sourceId}`, 'utf8'));
+      decipher.setAuthTag(tag);
+      const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+      const parsed = JSON.parse(decrypted) as Partial<StoredSessionPayload>;
+      const safeExtra = sanitizeExtraHeaders(parsed.extraHeaders);
+      if (
+        typeof parsed.fetchUrl !== 'string' ||
+        typeof parsed.origin !== 'string' ||
+        (!parsed.cookie && !parsed.authorization && !hasAuthBearingExtraHeader(safeExtra))
+      ) {
+        return null;
+      }
+      const parsedUrl = new URL(parsed.fetchUrl);
+      if (parsedUrl.origin !== parsed.origin) return null;
+      const method: 'GET' | 'POST' = parsed.method === 'POST' ? 'POST' : 'GET';
+      const requestBody =
+        method === 'POST' && typeof parsed.requestBody === 'string' && parsed.requestBody.length <= 6000
+          ? parsed.requestBody
+          : undefined;
+      return {
+        payload: {
+          fetchUrl: parsed.fetchUrl,
+          origin: parsed.origin,
+          method,
+          requestBody,
+          cookie: parsed.cookie ? sanitizeHeaderValue(parsed.cookie, 8192) : undefined,
+          authorization: parsed.authorization ? sanitizeHeaderValue(parsed.authorization, 4096) : undefined,
+          extraHeaders: safeExtra,
+        },
+        usedFallbackKey: i > 0,
+      };
+    } catch {
+      // Try next candidate key
     }
-    const parsedUrl = new URL(parsed.fetchUrl);
-    if (parsedUrl.origin !== parsed.origin) return null;
-    const method: 'GET' | 'POST' = parsed.method === 'POST' ? 'POST' : 'GET';
-    const requestBody =
-      method === 'POST' && typeof parsed.requestBody === 'string' && parsed.requestBody.length <= 6000
-        ? parsed.requestBody
-        : undefined;
-    return {
-      fetchUrl: parsed.fetchUrl,
-      origin: parsed.origin,
-      method,
-      requestBody,
-      cookie: parsed.cookie ? sanitizeHeaderValue(parsed.cookie, 8192) : undefined,
-      authorization: parsed.authorization ? sanitizeHeaderValue(parsed.authorization, 4096) : undefined,
-      extraHeaders: safeExtra,
-    };
-  } catch {
-    return null;
   }
+  return null;
 }
 
 function mergeSetCookies(
@@ -725,6 +756,7 @@ async function guardedFetchPage(
   let currentUrl = initialUrl;
   let redirectedToLogin = false;
   const collectedSetCookies: string[] = [];
+  let rollingCookie = ephemeralHeaders?.cookie;
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     const validated = await assertPublicHttpUrl(currentUrl);
@@ -733,8 +765,9 @@ async function guardedFetchPage(
     }
     try {
       const headers: Record<string, string> = {
-        'User-Agent':
-          'Mozilla/5.0 (compatible; AlmanacEventReader/1.0; +https://almanac.local)',
+        'User-Agent': ephemeralHeaders
+          ? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36'
+          : 'Mozilla/5.0 (compatible; AlmanacEventReader/1.0; +https://almanac.local)',
         Accept:
           'text/html,application/xhtml+xml,application/xml,application/rss+xml,application/atom+xml,application/json;q=0.9,text/plain;q=0.8,*/*;q=0.5',
         'Accept-Language': 'en-US,en;q=0.9',
@@ -742,7 +775,7 @@ async function guardedFetchPage(
 
       // Strictly forward ephemeral session headers ONLY to the original target origin
       if (ephemeralHeaders && validated.origin === initialOrigin) {
-        if (ephemeralHeaders.cookie) headers.Cookie = ephemeralHeaders.cookie;
+        if (rollingCookie) headers.Cookie = rollingCookie;
         if (ephemeralHeaders.authorization) headers.Authorization = ephemeralHeaders.authorization;
         if (ephemeralHeaders.extraHeaders) {
           for (const [k, v] of Object.entries(ephemeralHeaders.extraHeaders)) {
@@ -766,7 +799,7 @@ async function guardedFetchPage(
         headers,
       });
 
-      // Capture same-origin Set-Cookie updates so long-lived sessions auto-refresh
+      // Capture same-origin Set-Cookie updates so long-lived sessions auto-refresh & carry across redirects
       if (ephemeralHeaders && validated.origin === initialOrigin) {
         const hdrsWithGetSetCookie = response.headers as Headers & {
           getSetCookie?: () => string[];
@@ -777,6 +810,10 @@ async function guardedFetchPage(
             : [];
         if (sc.length > 0) {
           collectedSetCookies.push(...sc);
+          const merged = mergeSetCookies(rollingCookie, sc);
+          if (merged.changed) {
+            rollingCookie = merged.cookie;
+          }
         }
       }
 
@@ -1965,15 +2002,16 @@ app.post('/api/sources/scan', requireAuth, async (req: AuthedRequest, res: Respo
     const encryptedSessionInput =
       typeof body.encryptedSession === 'string' ? body.encryptedSession.trim() : '';
     if (encryptedSessionInput.length > 0) {
-      const storedSession = decryptStoredSession(uid, sourceId, encryptedSessionInput);
-      if (!storedSession) {
+      const decryptedResult = decryptStoredSession(uid, sourceId, encryptedSessionInput);
+      if (!decryptedResult) {
         res.status(422).json({
           requiresLogin: true,
           sessionExpired: true,
-          error: `Saved login session for ${hostname} could not be unlocked (it may have expired or the server restarted). Reconnect once to resume automatic daily checks.`,
+          error: `Saved login session for ${hostname} could not be unlocked (encryption key changed). Reconnect once to resume automatic daily checks.`,
         });
         return;
       }
+      const { payload: storedSession, usedFallbackKey } = decryptedResult;
 
       const validatedTarget = await assertPublicHttpUrl(storedSession.fetchUrl);
       const authFetch = await guardedFetchPage(validatedTarget.toString(), {
@@ -1988,28 +2026,52 @@ app.post('/api/sources/scan', requireAuth, async (req: AuthedRequest, res: Respo
         storedSession.cookie,
         authFetch.setCookies,
       );
-      const refreshedEncryptedSession = cookiesRotated
-        ? encryptStoredSession(uid, sourceId, {
-            ...storedSession,
-            cookie: mergedCookie,
-          })
-        : undefined;
+      const refreshedEncryptedSession =
+        cookiesRotated || usedFallbackKey
+          ? encryptStoredSession(uid, sourceId, {
+              ...storedSession,
+              cookie: mergedCookie,
+            })
+          : undefined;
 
-      if (!authFetch.ok || !authFetch.body || authFetch.redirectedToLogin) {
+      const isDefiniteAuthFailure =
+        Boolean(authFetch.redirectedToLogin) ||
+        authFetch.httpStatus === 401 ||
+        authFetch.httpStatus === 403;
+
+      if (isDefiniteAuthFailure) {
         res.status(422).json({
           requiresLogin: true,
           sessionExpired: true,
-          error: `Your saved session for ${hostname} has expired (${authFetch.reason || 'redirected to login'}). Reconnect once to resume automatic daily checks.`,
+          error: `Your saved session for ${hostname} expired (${authFetch.reason || 'redirected to login'}). Reconnect once to resume automatic daily checks.`,
+        });
+        return;
+      }
+
+      // Transient network/timeout/5xx error: keep the saved session connected so it retries later
+      if (!authFetch.ok || !authFetch.body) {
+        res.status(502).json({
+          requiresLogin: false,
+          sessionExpired: false,
+          error: `Temporary issue reaching ${hostname} (${authFetch.reason || 'request failed'}). Your saved session is still connected and will retry on the next check.`,
         });
         return;
       }
 
       const digest = extractPageDigest(authFetch.body, authFetch.finalUrl, authFetch.contentType);
-      if (digest.looksLikeSpaOrChallenge || looksLikeLoginWallHtml(digest.cleanedText, digest.title)) {
+      if (looksLikeLoginWallHtml(digest.cleanedText, digest.title)) {
         res.status(422).json({
           requiresLogin: true,
           sessionExpired: true,
           error: `Your saved session for ${hostname} returned a login page. Reconnect once to resume automatic daily checks.`,
+        });
+        return;
+      }
+      if (digest.looksLikeSpaOrChallenge) {
+        res.status(502).json({
+          requiresLogin: false,
+          sessionExpired: false,
+          error: `${hostname} temporarily returned an empty shell or bot check. Your saved session is still connected — try checking again shortly.`,
         });
         return;
       }
